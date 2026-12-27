@@ -40,7 +40,7 @@ from my_ai_novel.ui_logic import (
     world_kind_value,
 )
 from my_ai_novel.models import DEFAULT_LLM_CONFIG
-from my_ai_novel.pyside_ui import build_pyside_stylesheet
+from my_ai_novel.pyside_ui import PYSIDE6_AVAILABLE, NovelDesktopUI as PySideNovelDesktopUI, build_pyside_stylesheet
 from my_ai_novel.ui_theme import (
     BUTTON_HOVER,
     BUTTON_PRESSED,
@@ -89,6 +89,17 @@ class FakeText:
             self.value += value
         else:
             self.value = value
+
+
+class FakeLabel:
+    def __init__(self, value: str = "") -> None:
+        self.value = value
+
+    def setText(self, value: str) -> None:
+        self.value = value
+
+    def text(self) -> str:
+        return self.value
 
 
 class UiThemeTests(unittest.TestCase):
@@ -397,6 +408,35 @@ class FakePipeline:
     ) -> dict[str, object]:
         self.calls.append(("rewrite", project_id, section_id, version_id, review_id, rewrite_mode, preserve, direction))
         return {"version_id": 103, "content": "改写"}
+
+    def automate_review_rewrite(
+        self,
+        project_id: int,
+        section_id: int,
+        version_id: int,
+        rewrite_mode: str,
+        preserve: list[str] | None = None,
+        direction: str = "",
+        max_rounds: int = 2,
+    ) -> dict[str, object]:
+        self.calls.append(
+            (
+                "automate_review_rewrite",
+                project_id,
+                section_id,
+                version_id,
+                rewrite_mode,
+                preserve or [],
+                direction,
+                max_rounds,
+            )
+        )
+        return {
+            "rewrite": {"version_id": 103, "content": "改写"},
+            "review_version_id": 102,
+            "review_rounds": 1,
+            "rewrite_count": 1,
+        }
 
     def continue_next_section(self, section_id: int) -> dict[str, object]:
         self.calls.append(("continue", section_id))
@@ -1187,12 +1227,12 @@ class UISmokeTests(unittest.TestCase):
             pipeline.calls,
             [
                 ("stream_draft", 42, 7, "rough"),
-                ("review", 42, 7, 101),
-                ("rewrite", 42, 7, 101, 102, "增强冲突", [], ""),
+                ("automate_review_rewrite", 42, 7, 101, "增强冲突", [], "", 2),
                 ("continue", 7),
             ],
         )
         self.assertEqual(store.finalized_section, (7, 103))
+        self.assertEqual(result["review_rounds"], 1)
         self.assertEqual(result["next_section"]["id"], 8)
 
     def test_single_writing_automation_configures_retry_until_finished(self) -> None:
@@ -2263,9 +2303,21 @@ class UISmokeTests(unittest.TestCase):
         automation_source = source[automation_start:automation_end]
         self.assertIn("draft = self._run_streaming_draft(project_id, section_id)", automation_source)
         self.assertNotIn("self.pipeline.write_section_draft(project_id, section_id, \"rough\")", automation_source)
+        self.assertIn("self.pipeline.automate_review_rewrite(", automation_source)
         self.assertIn("def _configure_llm_retry", source)
         self.assertIn("configure_retry_until_cancel(cancel_event, on_retry)", source)
         self.assertIn("self.bridge.status.emit", source)
+
+    def test_tkinter_writing_automation_uses_bounded_review_rewrite(self) -> None:
+        source = (SRC / "my_ai_novel" / "ui.py").read_text(encoding="utf-8")
+        automation_start = source.index("def _run_writing_automation(")
+        automation_end = source.index("def _run_single_writing_automation(", automation_start)
+        automation_source = source[automation_start:automation_end]
+        self.assertIn("draft = self._run_streaming_draft(project_id, section_id)", automation_source)
+        self.assertIn("self.pipeline.automate_review_rewrite(", automation_source)
+        self.assertNotIn("self.pipeline.review_section(", automation_source)
+        self.assertNotIn("self.pipeline.rewrite_section(", automation_source)
+        self.assertIn('review_rewrite["rewrite"]["version_id"]', automation_source)
 
     def test_pyside_chapter_memory_does_not_inherit_retry_until_cancel(self) -> None:
         source = (SRC / "my_ai_novel" / "pyside_ui.py").read_text(encoding="utf-8")
@@ -2293,6 +2345,37 @@ class UISmokeTests(unittest.TestCase):
         self.assertIn("def _display_version_id", source)
         self.assertIn("return int(self.current_version_ids[row_index])", source)
         self.assertIn("版本比较：", source)
+
+    def test_pyside_version_title_shows_metadata_without_selection_placeholder(self) -> None:
+        if not PYSIDE6_AVAILABLE:
+            self.skipTest("PySide6 is not installed")
+        ui = object.__new__(PySideNovelDesktopUI)
+        ui.version_text_title = FakeLabel("旧标题")
+        ui.current_version_ids = [10, 11]
+
+        ui._set_version_text_title(None)
+
+        self.assertEqual(ui.version_text_title.text(), "")
+
+        ui._set_version_text_title({
+            "id": 11,
+            "kind": "rewrite",
+            "status": "usable",
+            "label": "局部改写",
+            "metadata_json": json.dumps({
+                "source_version_id": 10,
+                "review_version_id": 20,
+                "rewrite_stage": "layered_local_rewrite",
+                "diagnostic_categories": ["style", "voice"],
+            }, ensure_ascii=False),
+        })
+
+        title = ui.version_text_title.text()
+        self.assertIn("类型: rewrite", title)
+        self.assertIn("来源版本: 10", title)
+        self.assertIn("审稿版本: 20", title)
+        self.assertIn("改写层级: layered_local_rewrite", title)
+        self.assertIn("诊断分类: style, voice", title)
 
     def test_pyside_tag_and_character_details_use_dialog_buttons(self) -> None:
         source = (SRC / "my_ai_novel" / "pyside_ui.py").read_text(encoding="utf-8")

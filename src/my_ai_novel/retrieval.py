@@ -8,7 +8,7 @@ from .llm import LLMClient, LLMError
 from .storage import NovelStore
 from .style_ingest import overused_motifs
 from .style_tags import selected_tag_definitions
-from .world_modules import extract_required_state_modules
+from .world_modules import build_character_voice_pack, extract_required_state_modules
 
 
 WORLD_KIND_PRIORITY = {
@@ -78,6 +78,34 @@ def tag_search(
     return rank_world_items(results, " ".join(tags))[:limit]
 
 
+def _section_character_names(section: dict[str, Any] | None) -> list[str]:
+    if not section:
+        return []
+    try:
+        raw = json.loads(section.get("characters_json") or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(name).strip() for name in raw if str(name or "").strip()]
+
+
+def _exact_character_items(items: list[dict[str, Any]], names: list[str]) -> list[dict[str, Any]]:
+    wanted = set(names)
+    if not wanted:
+        return []
+    matched = []
+    seen = set()
+    for item in items:
+        if item.get("kind") != "character":
+            continue
+        name = str(item.get("name", "") or "").strip()
+        if name in wanted and item.get("id") not in seen:
+            matched.append(item)
+            seen.add(item.get("id"))
+    return matched
+
+
 def _cosine(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -126,14 +154,15 @@ def retrieve_context(
     section = store.get_section(section_id) if section_id else None
     chapter = store.get_chapter(chapter_id) if chapter_id else None
     tags = []
+    character_names = _section_character_names(section)
     if section:
         tags.extend(str(section.get("location", "")).split())
-        try:
-            tags.extend(json.loads(section.get("characters_json") or "[]"))
-        except json.JSONDecodeError:
-            pass
+        tags.extend(character_names)
     found: list[dict[str, Any]] = []
     notes = []
+    project_characters = store.list_world_items(project_id, "character")
+    exact_characters = _exact_character_items(project_characters, character_names)
+    found.extend(exact_characters)
     found.extend(keyword_search(store, project_id, query, limit=limit))
     found.extend(tag_search(store, project_id, tags, limit=limit))
     if llm:
@@ -150,7 +179,9 @@ def retrieve_context(
             continue
         seen.add(item["id"])
         deduped.append(item)
-    deduped = rank_world_items(deduped, query)
+    ranked = rank_world_items(deduped, query)
+    exact_ids = {item.get("id") for item in exact_characters}
+    deduped = exact_characters + [item for item in ranked if item.get("id") not in exact_ids]
     forbidden = store.list_world_items(project_id, "forbidden")
     # AC-002：近期剧情只取已定稿正文，去掉 review/section_plan 噪声，按小节顺序取最近几节。
     recent_plot = store.list_finalized_section_versions(chapter_id)[-5:] if chapter_id else []
@@ -170,8 +201,10 @@ def retrieve_context(
     project = store.get_project(project_id) or {}
     active_tags = selected_tag_definitions(project)
     state_modules = extract_required_state_modules(deduped + forbidden, active_tags)
+    character_voice_pack = build_character_voice_pack(character_names, project_characters)
     return {
         "long_term": deduped[:limit],
+        "character_voice_pack": character_voice_pack,
         "state_modules": state_modules,
         "active_style_tags": active_tags,
         "recent_plot": recent_plot,

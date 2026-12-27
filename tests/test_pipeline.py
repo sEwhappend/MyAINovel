@@ -77,7 +77,10 @@ class FakeLLM:
                 "summary": "需压缩",
             }
         if agent_name == "rewriter":
-            return {"content": "改写正文", "rewrite_notes": "已压缩"}
+            user_payload = json.loads(messages[-1]["content"].split("\n", 1)[1])
+            preserved = [str(text) for text in user_payload.get("preserve", []) if str(text)]
+            suffix = "\n" + "\n".join(preserved) if preserved else ""
+            return {"content": "改写正文" + suffix, "rewrite_notes": "已压缩"}
         if agent_name == "world_item_enricher":
             return {
                 "name": "林砚改名",
@@ -436,11 +439,15 @@ class PipelineTests(unittest.TestCase):
 
     def setUp(self) -> None:
         TEST_OUTPUT.mkdir(exist_ok=True)
-        self.store = NovelStore(TEST_OUTPUT / f"pipeline_{uuid.uuid4().hex}.db")
+        run_id = uuid.uuid4().hex
+        self.store = NovelStore(
+            TEST_OUTPUT / f"pipeline_{run_id}.db",
+            TEST_OUTPUT / f"pipeline_projects_{run_id}",
+        )
         self.project_id = self.store.create_project({"title": "测试", "global_concept": "旧宅"})
         self.pipeline = NovelPipeline(self.store, FakeLLM())
 
-    def test_ac003_latest_scene_brief_from_section_plan_version(self) -> None:
+    def test_ac003_latest_scene_brief_from_legacy_labeled_section_plan_version(self) -> None:
         cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
         sid = self.store.save_section(cid, {"number": 1, "title": "节一"})
         self.store.save_version({
@@ -451,6 +458,29 @@ class PipelineTests(unittest.TestCase):
         brief = self.pipeline._latest_scene_brief(self.project_id, sid)
         self.assertEqual(brief["scene_goal"], "进入旧塔")
         self.assertIn("value_shift", brief)
+
+    def test_scene_and_dialogue_plans_use_separate_version_kinds(self) -> None:
+        cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
+        sid = self.store.save_section(cid, {"number": 1, "title": "节一"})
+
+        scene = self.pipeline.direct_scene(self.project_id, sid)
+        dialogue = self.pipeline.generate_dialogue_psychology(self.project_id, sid)
+
+        self.assertEqual(self.store.get_version(scene["version_id"])["kind"], "scene_plan")
+        self.assertEqual(self.store.get_version(dialogue["version_id"])["kind"], "dialogue_plan")
+        self.assertIsNotNone(self.pipeline._latest_scene_brief(self.project_id, sid))
+        self.assertIsNotNone(self.pipeline._latest_dialogue_brief(self.project_id, sid))
+
+    def test_plain_section_plan_is_not_used_as_scene_brief(self) -> None:
+        cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
+        sid = self.store.save_section(cid, {"number": 1, "title": "节一"})
+        self.store.save_version({
+            "project_id": self.project_id, "chapter_id": cid, "section_id": sid,
+            "kind": "section_plan", "label": "小节规划", "content": "普通规划",
+            "metadata": {"goal": "不是场景方案"},
+        })
+
+        self.assertIsNone(self.pipeline._latest_scene_brief(self.project_id, sid))
 
     def test_ac003_latest_scene_brief_none_when_absent(self) -> None:
         cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
@@ -485,6 +515,76 @@ class PipelineTests(unittest.TestCase):
         result = self.pipeline.automate_review_rewrite(self.project_id, sid, draft_v, "粗稿")
         self.assertEqual(result["review_rounds"], 1)  # FakeLLM 审稿为 medium，不复审
         self.assertEqual(result["rewrite_count"], 1)
+
+    def test_ac004_persistent_high_severity_stops_after_two_rounds(self) -> None:
+        class AlwaysHighLLM(FakeLLM):
+            def chat_json(self, agent_name, messages, schema_hint=None):
+                if agent_name == "reviewer":
+                    return {
+                        "issues": [{
+                            "type": "consistency",
+                            "severity": "high",
+                            "location": "第一段",
+                            "evidence": "剧情事实冲突",
+                            "suggestion": "修正事实",
+                        }],
+                        "summary": "仍有高风险问题",
+                    }
+                return super().chat_json(agent_name, messages, schema_hint)
+
+        cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
+        sid = self.store.save_section(cid, {"number": 1, "title": "节一", "goal": "g"})
+        draft_v = self.store.save_version({
+            "project_id": self.project_id,
+            "chapter_id": cid,
+            "section_id": sid,
+            "kind": "draft",
+            "label": "粗稿",
+            "content": "草稿",
+        })
+
+        result = NovelPipeline(self.store, AlwaysHighLLM()).automate_review_rewrite(
+            self.project_id, sid, draft_v, "按意见改写"
+        )
+
+        self.assertEqual(result["review_rounds"], 2)
+        self.assertEqual(result["rewrite_count"], 2)
+
+    def test_rewrite_rejects_result_that_changes_locked_text(self) -> None:
+        class ViolatingRewriterLLM(FakeLLM):
+            def chat_json(self, agent_name, messages, schema_hint=None):
+                if agent_name == "rewriter":
+                    return {"content": "改写后删除了锁定句", "rewrite_notes": ""}
+                return super().chat_json(agent_name, messages, schema_hint)
+
+        cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
+        sid = self.store.save_section(cid, {"number": 1, "title": "节一", "goal": "g"})
+        draft_v = self.store.save_version({
+            "project_id": self.project_id,
+            "chapter_id": cid,
+            "section_id": sid,
+            "kind": "draft",
+            "label": "粗稿",
+            "content": "必须保留的原句。\n其他正文。",
+        })
+        pipe = NovelPipeline(self.store, ViolatingRewriterLLM())
+        review = pipe.review_section(self.project_id, sid, draft_v)
+        rewrite_count = len(self.store.list_versions(self.project_id, section_id=sid, kind="rewrite"))
+
+        with self.assertRaisesRegex(ValueError, "用户锁定文本"):
+            pipe.rewrite_section(
+                self.project_id,
+                sid,
+                draft_v,
+                int(review["version_id"]),
+                "按意见改写",
+                ["必须保留的原句。"],
+            )
+
+        self.assertEqual(
+            len(self.store.list_versions(self.project_id, section_id=sid, kind="rewrite")),
+            rewrite_count,
+        )
 
     def test_generate_novel_candidates_uses_search_profile_and_schema(self) -> None:
         llm = InspectingFakeLLM()
@@ -669,6 +769,110 @@ class PipelineTests(unittest.TestCase):
             pipeline.llm.stream_messages,
             "这次只输出正文内容本身，不要输出 JSON、标题、说明或寒暄。",
         )
+
+    def test_writing_payload_injects_exact_voice_plans_and_style_contract(self) -> None:
+        self.store.update_project(
+            self.project_id,
+            {
+                "style": "克制悬疑",
+                "writing_style_guide": "短句，少解释，多动作。",
+                "pov": "第三人称有限视角",
+                "dialogue_quote_style": "cn_corner_quotes",
+            },
+        )
+        self.store.save_world_item(
+            self.project_id,
+            {
+                "kind": "character",
+                "name": "林砚",
+                "summary": "调查者",
+                "details": {
+                    "identity": "调查者",
+                    "speech_style": "短句，先说结论",
+                    "speech_style_profile": {
+                        "sentence_length": "偏短",
+                        "tone": ["克制"],
+                        "taboo_words": ["命中注定"],
+                    },
+                },
+            },
+        )
+        chapter_id = self.store.save_chapter(self.project_id, {"number": 1, "title": "旧宅"})
+        section_id = self.store.save_section(
+            chapter_id,
+            {
+                "number": 1,
+                "title": "走廊",
+                "characters_json": ["林砚", "未建卡角色"],
+                "goal": "发现拖痕",
+                "conflict": "同伴催促离开",
+                "emotion_shift": "克制到警惕",
+            },
+        )
+        llm = InspectingFakeLLM()
+        pipeline = NovelPipeline(self.store, llm)
+        pipeline.direct_scene(self.project_id, section_id)
+        pipeline.generate_dialogue_psychology(self.project_id, section_id)
+
+        draft = pipeline.write_section_draft(self.project_id, section_id)
+        draft_call = next(call for call in reversed(llm.calls) if call["agent_name"] == "draft_writer")
+        payload = json.loads(draft_call["messages"][-1]["content"].split("\n", 1)[1])
+
+        self.assertEqual(payload["character_voice_pack"]["characters"][0]["name"], "林砚")
+        self.assertEqual(payload["missing_character_cards"], ["未建卡角色"])
+        self.assertIn("scene_brief", payload)
+        self.assertIn("dialogue_brief", payload)
+        self.assertEqual(payload["section_style_contract"]["pov"], "第三人称有限视角")
+        self.assertIn("短句，少解释，多动作。", payload["section_style_contract"]["narrative_guidance"])
+        ordered = list(payload)
+        self.assertLess(ordered.index("character_voice_pack"), ordered.index("context"))
+        self.assertLess(ordered.index("context"), ordered.index("scene_brief"))
+        self.assertLess(ordered.index("dialogue_brief"), ordered.index("section_style_contract"))
+        metadata = json.loads(self.store.get_version(draft["version_id"])["metadata_json"])
+        self.assertEqual(metadata["character_voice_names"], ["林砚"])
+        self.assertTrue(metadata["scene_plan_applied"])
+        self.assertTrue(metadata["dialogue_plan_applied"])
+        self.assertTrue(metadata["style_contract_applied"])
+
+        streaming = NovelPipeline(self.store, StreamingFakeLLM())
+        streaming.write_section_draft_streaming(self.project_id, section_id, "rough", lambda delta: None)
+        stream_payload = json.loads(streaming.llm.stream_messages[-1]["content"].split("\n", 1)[1])
+        for field in (
+            "character_voice_pack",
+            "missing_character_cards",
+            "context",
+            "scene_brief",
+            "dialogue_brief",
+            "section_style_contract",
+        ):
+            self.assertIn(field, stream_payload)
+
+    def test_review_and_rewrite_metadata_records_sources_and_categories(self) -> None:
+        chapter_id = self.store.save_chapter(self.project_id, {"number": 1, "title": "旧宅"})
+        section_id = self.store.save_section(
+            chapter_id,
+            {"number": 1, "title": "走廊", "goal": "发现拖痕", "status": "planned"},
+        )
+        draft = self.pipeline.write_section_draft(self.project_id, section_id)
+        review = self.pipeline.review_section(self.project_id, section_id, draft["version_id"])
+        rewrite = self.pipeline.rewrite_section(
+            self.project_id,
+            section_id,
+            draft["version_id"],
+            review["version_id"],
+            "按意见改写",
+            ["锁定原句"],
+        )
+
+        review_meta = json.loads(self.store.get_version(review["version_id"])["metadata_json"])
+        rewrite_meta = json.loads(self.store.get_version(rewrite["version_id"])["metadata_json"])
+        self.assertEqual(review_meta["source_version_id"], draft["version_id"])
+        self.assertEqual(review_meta["diagnostic_categories"], ["pacing"])
+        self.assertEqual(review_meta["diagnostic_passes"], ["reviewer", "style_reviewer", "voice_reviewer"])
+        self.assertEqual(rewrite_meta["source_version_id"], draft["version_id"])
+        self.assertEqual(rewrite_meta["review_version_id"], review["version_id"])
+        self.assertEqual(rewrite_meta["rewrite_stage"], "layered_local_rewrite")
+        self.assertEqual(rewrite_meta["preserve_count"], 1)
 
     def test_expand_global_concept_streaming_saves_outline_metadata(self) -> None:
         llm = GlobalOutlineStreamingFakeLLM()
@@ -961,7 +1165,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(any("项目级写作约束" in message for message in system_messages))
         self.assertTrue(any("短句，少解释，多动作。" in message for message in system_messages))
         user_message = llm.calls[-1]["messages"][-1]["content"]
-        self.assertIn("project_writing_constraints", user_message)
+        self.assertNotIn("project_writing_constraints", user_message)
 
     def test_context_retrieval_trace_is_written_to_llm_call_log(self) -> None:
         self.store.update_project(self.project_id, {"writing_style_guide": "冷峻，少形容。"})
@@ -1907,6 +2111,37 @@ class PipelineTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "已定稿小节"):
             self.pipeline.write_chapter_memory(self.project_id, chapter_id)
+
+    def test_write_chapter_memory_excludes_unfinalized_section_content(self) -> None:
+        chapter_id = self.store.save_chapter(self.project_id, {"number": 1, "title": "旧宅入口"})
+        finalized_id = self.store.save_section(chapter_id, {"number": 1, "title": "已定稿"})
+        pending_id = self.store.save_section(chapter_id, {"number": 2, "title": "未定稿"})
+        finalized_version = self.store.save_version({
+            "project_id": self.project_id,
+            "chapter_id": chapter_id,
+            "section_id": finalized_id,
+            "kind": "rewrite",
+            "label": "定稿",
+            "content": "只允许反写这一段。",
+        })
+        self.store.save_version({
+            "project_id": self.project_id,
+            "chapter_id": chapter_id,
+            "section_id": pending_id,
+            "kind": "draft",
+            "label": "粗稿",
+            "content": "未采用内容绝不能反写。",
+        })
+        self.store.finalize_section(finalized_id, finalized_version)
+        llm = InspectingFakeLLM()
+
+        NovelPipeline(self.store, llm).write_chapter_memory(self.project_id, chapter_id)
+
+        call = next(item for item in llm.calls if item["agent_name"] == "chapter_memory_writer")
+        payload = json.loads(call["messages"][-1]["content"].split("\n", 1)[1])
+        serialized = json.dumps(payload["finalized_sections"], ensure_ascii=False)
+        self.assertIn("只允许反写这一段。", serialized)
+        self.assertNotIn("未采用内容绝不能反写。", serialized)
 
 
 if __name__ == "__main__":

@@ -653,6 +653,7 @@ class LLMTests(unittest.TestCase):
         self.assertLess(messages[0]["content"].index('"genre"'), messages[0]["content"].index('"title"'))
         self.assertLess(messages[0]["content"].index('"title"'), messages[0]["content"].index('"writing_style_guide"'))
         self.assertIn("输入数据如下", messages[1]["content"])
+        self.assertNotIn("project_writing_constraints", messages[1]["content"])
 
     def test_chat_retries_with_conservative_payload_when_remote_closes(self) -> None:
         captured_payloads = []

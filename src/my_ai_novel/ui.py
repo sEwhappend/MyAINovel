@@ -1444,19 +1444,16 @@ class NovelDesktopUI:
         draft = self._run_streaming_draft(project_id, section_id)
         draft_version_id = int(draft["version_id"])
         self._raise_if_automation_cancelled(cancel_event)
-        review = self.pipeline.review_section(project_id, section_id, draft_version_id)
-        review_version_id = int(review["version_id"])
-        self._raise_if_automation_cancelled(cancel_event)
-        rewrite = self.pipeline.rewrite_section(
+        review_rewrite = self.pipeline.automate_review_rewrite(
             project_id,
             section_id,
             draft_version_id,
-            review_version_id,
             rewrite_mode,
             [],
             direction,
         )
-        rewrite_version_id = int(rewrite["version_id"])
+        rewrite_version_id = int(review_rewrite["rewrite"]["version_id"])
+        review_version_id = review_rewrite.get("review_version_id")
         self._raise_if_automation_cancelled(cancel_event)
         self.store.finalize_section(section_id, rewrite_version_id)
         self._raise_if_automation_cancelled(cancel_event)
@@ -1473,6 +1470,7 @@ class NovelDesktopUI:
             "draft_version_id": draft_version_id,
             "review_version_id": review_version_id,
             "rewrite_version_id": rewrite_version_id,
+            "review_rounds": review_rewrite.get("review_rounds"),
             "next_section": next_section,
             "next_message": next_message,
         }

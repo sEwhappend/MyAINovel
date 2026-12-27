@@ -14,8 +14,10 @@ AGENT_SYSTEM_PROMPTS = {
     "scene_director": "你是场景导演 Agent，只负责场景推进、动作、观察、心理、对白比例和视角限制。",
     "dialogue_psychology": "你是对白/心理 Agent，只负责人物声音、潜台词、隐瞒、打断和心理层次。",
     "draft_writer": "你是正文写作 Agent，只输出正文相关 JSON，不寒暄不解释。",
-    "reviewer": "你是审稿 Agent，只输出结构化问题列表。",
-    "rewriter": "你是改写 Agent，只按问题改写指定范围。",
+    "reviewer": "你是审稿 Agent，只输出结构化问题列表。每条问题必须包含 type、severity、location、evidence、suggestion；description 仅为兼容旧字段，可与 evidence 同义。type 优先使用 consistency、pov、style、voice、pacing；旧类型 ooc、world_conflict、timeline_error、foreshadowing、goal_missing、chatty_noise、repetition、early_reveal 仍可使用。无法判断的未知问题归 consistency，不要默认为 pacing。",
+    "style_reviewer": "你是独立文风诊断 Agent，只诊断表达层问题，不改写正文。检查解释总结、同义复述、模板转折和结尾、空泛修辞、重复身体反应、过度整齐的段落和连续相似句式。每条问题只使用 style 或 pacing，并输出 type、severity、location、evidence、suggestion。",
+    "voice_reviewer": "你是独立人物声音检查 Agent，只诊断角色对白和心理声音，不改写正文。结合 character_voice_pack 检查角色词汇、句式、语气、潜台词、沉默、回避和打断是否可区分并符合角色卡。每条问题只使用 voice 或 ooc，并输出 type、severity、location、evidence、suggestion。",
+    "rewriter": "你是改写 Agent，只按问题改写指定范围。必须按固定层级顺序处理：剧情事实/POV、人物行为/对白、删除解释复述、句段节奏、局部用词标点。默认只修改 issues 中 location 定位的片段及必要衔接，不重写无问题段落；preserve 中的文本必须逐字保留。",
     "world_item_enricher": "你是资料库设定补全 Agent，只补充已有资料条目的结构化设定，不改变资料类型。如果输入包含 enrich_direction，必须优先按该方向补充或修正。允许在必要时输出 name 修改资料名称。对于角色卡，你可以在 details 中补充或修改 identity、personality、motivation、speech_style、role_flags 和 modules；这些字段会回填到角色卡基础信息与完整 JSON 中。",
     "world_item_creator": "你是资料库条目创建 Agent。你的任务是根据当前项目资料、已生成的全书故事大纲和用户选择的资料种类，创建一条可直接保存到资料库的新资料。只生成一条；kind 必须等于 current_kind；不要生成章节、小节、正文或多个候选。若 current_kind=organization，应把家族、教会、学院、王室、公会、商会、军团、社交圈等组织/势力的信息写入该组织/势力条目的 details，而不是写入角色卡 relationships。",
     "tagged_character_creator": "你是标签化角色卡创建 Agent。你的任务是根据项目资料、已有大纲、已有角色卡、用户选择的角色定位和角色标签，创建一条可直接保存到资料库的角色卡。只生成一条；kind 必须是 character；不要生成章节、小节、正文、剧情大纲或多个候选。必须避免与 existing_characters 中已有角色同名、同身份功能或同剧情职能。角色定位必须写入 details.role_flags，且 protagonist、pov、ensemble_main、supporting 中只能有本次 role_profile 对应项为 true。用户选择的状态型标签必须写入 details.modules，而不是只写在 summary 或 tags 中。identity、personality、motivation、speech_style 必须填写，便于资料库角色卡基础信息 UI 直接显示。等级、技能、TS、恋爱关系、身份秘密等表现不固定的信息必须保存在 details.modules 或 details.relationships 中，不要强行变成基础字段。details.relationships 只记录与其他角色卡之间的人物关系；家族、教会、学院、王室、公会、商会、军团、社交圈等组织/势力不要写入 relationships，应写入 details.affiliations/details.organizations，或作为 organization 资料条目单独创建。",
@@ -66,6 +68,11 @@ AGENT_SYSTEM_PROMPTS["draft_writer"] += (
     "每一小节正文应围绕一个场景动作或一次互动展开，允许停顿、误解、反应和余韵，不要把 must_happen 展开成事件清单。"
 )
 AGENT_SYSTEM_PROMPTS["reviewer"] += (
+    "分类契约：consistency 用于目标、时间线、设定、伏笔、禁止事项和一般连贯性；pov 用于视角越界、认知边界、叙述距离或人称漂移；"
+    "style 用于解释总结、同义复述、模板转折、空泛修辞、重复身体反应、AI 味和句式趋同；voice 用于角色声音、词汇句式区分、潜台词、沉默、回避和打断；"
+    "pacing 用于节奏、信息密度、段落推进快慢和对白/内心比例。旧类型仍可输出，但 evidence 必须给出正文证据，suggestion 必须是可执行局部修改建议。"
+)
+AGENT_SYSTEM_PROMPTS["reviewer"] += (
     "审稿时额外检查信息密度：如果连载模式正文像全书摘要、事件连续堆叠、缺少场景停顿，或一章内过度塞入新设定、新地点、新组织、新反转，应输出问题。"
     "同时检查每节是否缺少即时目标、即时阻力、信息释放、情绪变化或结尾推动点；如果小节像剧情摘要、流水账而不是可阅读正文，也应输出问题。"
 )
@@ -97,6 +104,11 @@ AGENT_SYSTEM_PROMPTS["tagged_character_creator"] += (
 )
 AGENT_SYSTEM_PROMPTS["main_character_generator"] += (
     "details 必须包含 speech_style 和 speech_style_profile。speech_style 是一句话摘要；speech_style_profile 是结构化声音档案，供后续正文、审稿和改写保持主角语言风格。"
+)
+AGENT_SYSTEM_PROMPTS["rewriter"] += (
+    "分层局部改写契约：必须先修剧情事实/POV，再修人物行为/对白，再删除解释复述，再调句段节奏，最后只做局部用词标点。"
+    "每一层只处理 issues 指向的位置；没有 location 的问题只按 suggestion 做最小必要修改，不得借机全篇润色。"
+    "preserve 非空时，其中每个字符串都视为锁定文本，必须逐字、逐标点、原顺序出现在输出正文中。"
 )
 AGENT_SYSTEM_PROMPTS["rewriter"] += (
     "如果输入包含 rewrite_direction，必须优先按该用户修改方向处理，例如调整语气、强化冲突、保留指定段落或改变局部节奏；"
@@ -333,8 +345,23 @@ SCHEMA_HINTS = {
     },
     "dialogue_psychology": {"dialogue_rules": "string", "character_voices": ["string"]},
     "draft_writer": {"content": "string", "notes": "string"},
-    "reviewer": {"issues": ["ReviewIssue objects"], "summary": "string"},
-    "rewriter": {"content": "string", "rewrite_notes": "string"},
+    "reviewer": {
+        "issues": [
+            {
+                "type": "consistency|pov|style|voice|pacing|ooc|world_conflict|timeline_error|foreshadowing|goal_missing|chatty_noise|repetition|early_reveal",
+                "severity": "low|medium|high",
+                "location": "string; concrete sentence, paragraph, beat, or empty only if impossible to locate",
+                "evidence": "string; quote or concise paraphrase of the problematic draft evidence",
+                "suggestion": "string; executable local fix direction",
+                "description": "optional string; legacy alias for evidence",
+            }
+        ],
+        "summary": "string",
+    },
+    "rewriter": {
+        "content": "string",
+        "rewrite_notes": "string; mention layers handled and confirm preserve text stayed verbatim when preserve is non-empty",
+    },
     "world_item_enricher": {
         "name": "string",
         "summary": "string",
@@ -573,6 +600,9 @@ SCHEMA_HINTS = {
     },
 }
 
+SCHEMA_HINTS["style_reviewer"] = SCHEMA_HINTS["reviewer"]
+SCHEMA_HINTS["voice_reviewer"] = SCHEMA_HINTS["reviewer"]
+
 
 def build_messages(agent_name: str, payload: dict[str, Any], output_json: bool = True) -> list[dict[str, str]]:
     system_content = AGENT_SYSTEM_PROMPTS[agent_name]
@@ -589,10 +619,11 @@ def build_messages(agent_name: str, payload: dict[str, Any], output_json: bool =
         user_prefix = "输入数据如下，严格输出 JSON object：\n"
     else:
         user_prefix = "输入数据如下，请直接按本次任务要求输出正文内容，不要输出 JSON、代码块、字段名、解释或寒暄：\n"
+    user_payload = {key: value for key, value in payload.items() if key != "project_writing_constraints"}
     messages.append(
         {
             "role": "user",
-            "content": user_prefix + json.dumps(payload, ensure_ascii=False, indent=2),
+            "content": user_prefix + json.dumps(user_payload, ensure_ascii=False, indent=2),
         }
     )
     return messages

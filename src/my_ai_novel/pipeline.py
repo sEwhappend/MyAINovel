@@ -1057,10 +1057,24 @@ class NovelPipeline:
         return {"version_id": version_id, **result}
 
     def direct_scene(self, project_id: int, section_id: int) -> dict[str, Any]:
-        return self._section_step(project_id, section_id, "scene_director", "scene_plan", "场景导演")
+        return self._section_step(
+            project_id,
+            section_id,
+            "scene_director",
+            "scene_plan",
+            "场景导演",
+            version_kind="scene_plan",
+        )
 
     def generate_dialogue_psychology(self, project_id: int, section_id: int) -> dict[str, Any]:
-        return self._section_step(project_id, section_id, "dialogue_psychology", "dialogue_rules", "对白心理")
+        return self._section_step(
+            project_id,
+            section_id,
+            "dialogue_psychology",
+            "dialogue_rules",
+            "对白心理",
+            version_kind="dialogue_plan",
+        )
 
     def write_section_draft(self, project_id: int, section_id: int, mode: str = "rough") -> dict[str, Any]:
         project = self._require(self.store.get_project(project_id), "project")
@@ -1071,12 +1085,9 @@ class NovelPipeline:
         context = self._with_retrieval_trace(
             retrieve_context(self.store, project_id, chapter["id"], section_id, section.get("goal", ""), self.llm)
         )
-        draft_payload = {"project": project, "chapter": chapter, "section": section, "context": context, "mode": mode}
-        scene_brief = self._latest_scene_brief(project_id, section_id)
-        if scene_brief:
-            draft_payload["scene_brief"] = scene_brief
+        draft_payload = self._section_writing_payload(project, chapter, section, context, mode)
         with self.llm.override_params(self._style_sampling_overrides(project)):
-            result = self._call("draft_writer", self._with_style_profile(draft_payload))
+            result = self._call("draft_writer", draft_payload)
         content = result.get("content", "")
         version_id = self.store.save_version(
             {
@@ -1086,7 +1097,7 @@ class NovelPipeline:
                 "kind": "draft",
                 "label": "粗稿" if mode == "rough" else mode,
                 "content": content,
-                "metadata": self._metadata_with_trace(result, context),
+                "metadata": self._draft_metadata(result, context, draft_payload, mode),
             }
         )
         self.store.update_section_status(section_id, "generated")
@@ -1107,11 +1118,8 @@ class NovelPipeline:
         context = self._with_retrieval_trace(
             retrieve_context(self.store, project_id, chapter["id"], section_id, section.get("goal", ""), self.llm)
         )
-        stream_payload = {"project": project, "chapter": chapter, "section": section, "context": context, "mode": mode}
-        scene_brief = self._latest_scene_brief(project_id, section_id)
-        if scene_brief:
-            stream_payload["scene_brief"] = scene_brief
-        payload = self._with_style_profile(self._with_project_writing_constraints(stream_payload))
+        stream_payload = self._section_writing_payload(project, chapter, section, context, mode)
+        payload = self._with_project_writing_constraints(stream_payload)
         messages = build_messages("draft_writer", payload, output_json=False)
         _append_to_first_system_before_user(messages, "这次只输出正文内容本身，不要输出 JSON、标题、说明或寒暄。")
         model = self.llm.config.get("chat_model") or self.llm.config.get("review_model") or ""
@@ -1157,7 +1165,7 @@ class NovelPipeline:
                 "kind": "draft",
                 "label": "粗稿" if mode == "rough" else mode,
                 "content": result["content"],
-                "metadata": self._metadata_with_trace(result, context),
+                "metadata": self._draft_metadata(result, context, stream_payload, mode),
             }
         )
         self.store.update_section_status(section_id, "generated")
@@ -1171,14 +1179,27 @@ class NovelPipeline:
         context = self._with_retrieval_trace(
             retrieve_context(self.store, project_id, chapter["id"], section_id, section.get("goal", ""), self.llm)
         )
+        review_payload = self._section_writing_payload(project, chapter, section, context, "review")
+        review_payload["draft"] = version["content"]
+        diagnostic_passes = (
+            ("reviewer", ["consistency", "pov"]),
+            ("style_reviewer", ["style", "pacing"]),
+            ("voice_reviewer", ["voice", "ooc"]),
+        )
+        issues: list[dict[str, str]] = []
+        summaries: list[str] = []
         with self.llm.override_params(self._style_sampling_overrides(project)):
-            result = self._call(
-                "reviewer",
-                self._with_style_profile(
-                    {"project": project, "section": section, "draft": version["content"], "context": context}
-                ),
-            )
-        issues = validate_review_issues(result)
+            for agent_name, dimensions in diagnostic_passes:
+                result = self._call(
+                    agent_name,
+                    {**review_payload, "review_dimensions": dimensions},
+                )
+                issues.extend(validate_review_issues(result))
+                summary = str(result.get("summary") or "").strip()
+                if summary:
+                    summaries.append(summary)
+        summary_text = "\n".join(summaries)
+        categories = sorted({str(issue.get("type") or "consistency") for issue in issues})
         saved_id = self.store.save_version(
             {
                 "project_id": project_id,
@@ -1186,15 +1207,22 @@ class NovelPipeline:
                 "section_id": section_id,
                 "kind": "review",
                 "label": "审稿意见",
-                "content": json.dumps({"issues": issues, "summary": result.get("summary", "")}, ensure_ascii=False, indent=2),
+                "content": json.dumps({"issues": issues, "summary": summary_text}, ensure_ascii=False, indent=2),
                 "metadata": self._metadata_with_trace(
-                    {"issues": issues, "summary": result.get("summary", "")},
+                    {
+                        "issues": issues,
+                        "summary": summary_text,
+                        "source_version_id": int(version_id),
+                        "diagnostic_categories": categories,
+                        "diagnostic_passes": [name for name, _ in diagnostic_passes],
+                        "character_voice_names": self._voice_pack_names(review_payload),
+                    },
                     context,
                 ),
             }
         )
         self.store.update_section_status(section_id, "review_pending")
-        return {"version_id": saved_id, "issues": issues, "summary": result.get("summary", "")}
+        return {"version_id": saved_id, "issues": issues, "summary": summary_text}
 
     def rewrite_section(
         self,
@@ -1214,13 +1242,20 @@ class NovelPipeline:
         review = self._require(self.store.get_version(review_id), "review")
         review_data = self._loads(review.get("content"))
         issues = validate_review_issues(review_data)
-        request = build_rewrite_request(section, draft["content"], issues, rewrite_mode, preserve or [], direction)
-        request["project"] = project
-        draft_metadata = self._loads(draft.get("metadata_json"))
-        request["retrieved_world_items"] = draft_metadata.get("retrieved_world_items", [])
+        chapter = self._require(self.store.get_chapter(section["chapter_id"]), "chapter")
+        context = self._with_retrieval_trace(
+            retrieve_context(self.store, project_id, chapter["id"], section_id, section.get("goal", ""), self.llm)
+        )
+        request = self._section_writing_payload(project, chapter, section, context, "rewrite")
+        request.update(build_rewrite_request(section, draft["content"], issues, rewrite_mode, preserve or [], direction))
         with self.llm.override_params(self._style_sampling_overrides(project)):
-            result = self._call("rewriter", self._with_style_profile(request))
+            result = self._call("rewriter", request)
+        rewritten_content = str(result.get("content", "") or "")
+        missing_preserved = [text for text in (preserve or []) if text and text not in rewritten_content]
+        if missing_preserved:
+            raise ValueError("改写结果未逐字保留用户锁定文本，已拒绝保存")
         chapter_id = section["chapter_id"]
+        categories = sorted({str(issue.get("type") or "consistency") for issue in issues})
         saved_id = self.store.save_version(
             {
                 "project_id": project_id,
@@ -1228,8 +1263,20 @@ class NovelPipeline:
                 "section_id": section_id,
                 "kind": "rewrite",
                 "label": rewrite_mode,
-                "content": result.get("content", ""),
-                "metadata": self._metadata_with_trace(result, {"retrieval_trace": request["retrieved_world_items"]}),
+                "content": rewritten_content,
+                "metadata": self._metadata_with_trace(
+                    {
+                        **result,
+                        "source_version_id": int(version_id),
+                        "review_version_id": int(review_id),
+                        "rewrite_stage": "layered_local_rewrite",
+                        "rewrite_mode": rewrite_mode,
+                        "diagnostic_categories": categories,
+                        "preserve_count": len(preserve or []),
+                        "character_voice_names": self._voice_pack_names(request),
+                    },
+                    context,
+                ),
             }
         )
         return {"version_id": saved_id, **result}
@@ -1302,6 +1349,7 @@ class NovelPipeline:
         agent_name: str,
         content_key: str,
         label: str,
+        version_kind: str = "section_plan",
     ) -> dict[str, Any]:
         section = self._require(self.store.get_section(section_id), "section")
         project = self._require(self.store.get_project(project_id), "project")
@@ -1315,7 +1363,7 @@ class NovelPipeline:
                 "project_id": project_id,
                 "chapter_id": chapter["id"],
                 "section_id": section_id,
-                "kind": "section_plan",
+                "kind": version_kind,
                 "label": label,
                 "content": result.get(content_key, json.dumps(result, ensure_ascii=False)),
                 "metadata": result,
@@ -1554,13 +1602,144 @@ class NovelPipeline:
             return payload
         return {**payload, "style_profile": compact}
 
-    def _latest_scene_brief(self, project_id: int, section_id: int) -> dict[str, Any] | None:
-        """本节最近一次场景导演方案(section_plan 版本的结构化 metadata)，供正文按场景结构写。"""
-        versions = self.store.list_versions(project_id, section_id=section_id, kind="section_plan")
+    def _section_style_contract(
+        self,
+        project: dict[str, Any],
+        section: dict[str, Any],
+        style_profile: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """把项目风格与画像压成当前小节可执行且不携带样本原文的合同。"""
+        constraints = build_project_writing_constraints(project)
+        prompt_modules = constraints.get("prompt_modules")
+        if not isinstance(prompt_modules, dict):
+            prompt_modules = {}
+        profile = style_profile if isinstance(style_profile, dict) else {}
+        narrative_guidance: list[str] = []
+        for value in (project.get("style"), project.get("writing_style_guide"), profile.get("summary")):
+            text = str(value or "").strip()
+            if text and text not in narrative_guidance:
+                narrative_guidance.append(text)
+        anti_ai_rules: list[str] = []
+        raw_rules = profile.get("anti_ai_rules")
+        if isinstance(raw_rules, list):
+            for value in raw_rules:
+                text = str(value or "").strip()
+                if text and text not in anti_ai_rules:
+                    anti_ai_rules.append(text)
+        contract = {
+            "pov": str(project.get("pov") or "").strip(),
+            "dialogue_quote_style": prompt_modules.get("dialogue_quote_style")
+            or project.get("dialogue_quote_style")
+            or "",
+            "narrative_guidance": narrative_guidance,
+            "sentence": profile.get("sentence", {}),
+            "paragraph": profile.get("paragraph", {}),
+            "dialogue": profile.get("dialogue", {}),
+            "description": profile.get("description", {}),
+            "emotion": profile.get("emotion", {}),
+            "pacing": profile.get("pacing", {}),
+            "punctuation_conventions": profile.get("punctuation_conventions", {}),
+            "scene_balance": {
+                "goal": section.get("goal", ""),
+                "conflict": section.get("conflict", ""),
+                "emotion_shift": section.get("emotion_shift", ""),
+                "target_words": section.get("target_words"),
+                "rule": "动作、心理和对白按场景需要变化，不机械平均，不用解释性心理代替行动。",
+            },
+            "anti_ai_rules": anti_ai_rules,
+            "active_style_tags": (prompt_modules.get("selected_tags") or {}).get("style", []),
+        }
+        return {key: value for key, value in contract.items() if value not in (None, "", [], {})}
+
+    def _section_writing_payload(
+        self,
+        project: dict[str, Any],
+        chapter: dict[str, Any],
+        section: dict[str, Any],
+        context: dict[str, Any],
+        mode: str,
+    ) -> dict[str, Any]:
+        """组装正文、审稿和改写共用的稳定动态上下文顺序。"""
+        styled = self._with_style_profile({"project": project})
+        style_profile = styled.get("style_profile") if isinstance(styled.get("style_profile"), dict) else {}
+        voice_pack = context.get("character_voice_pack")
+        if not isinstance(voice_pack, dict):
+            voice_pack = {"characters": [], "missing_characters": []}
+        payload: dict[str, Any] = {
+            "project": project,
+            "chapter": chapter,
+            "section": section,
+            "mode": mode,
+            "character_voice_pack": voice_pack,
+            "missing_character_cards": voice_pack.get("missing_characters", []),
+            "context": context,
+        }
+        scene_brief = self._latest_scene_brief(int(project["id"]), int(section["id"]))
+        dialogue_brief = self._latest_dialogue_brief(int(project["id"]), int(section["id"]))
+        if scene_brief:
+            payload["scene_brief"] = scene_brief
+        if dialogue_brief:
+            payload["dialogue_brief"] = dialogue_brief
+        if style_profile:
+            payload["style_profile"] = style_profile
+        payload["section_style_contract"] = self._section_style_contract(project, section, style_profile)
+        return payload
+
+    @staticmethod
+    def _voice_pack_names(payload: dict[str, Any]) -> list[str]:
+        pack = payload.get("character_voice_pack")
+        if isinstance(pack, dict):
+            pack = pack.get("characters", [])
+        if not isinstance(pack, list):
+            return []
+        return [
+            str(item.get("name") or "")
+            for item in pack
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+
+    def _draft_metadata(
+        self,
+        result: dict[str, Any],
+        context: dict[str, Any],
+        payload: dict[str, Any],
+        mode: str,
+    ) -> dict[str, Any]:
+        return self._metadata_with_trace(
+            {
+                **result,
+                "generation_mode": mode,
+                "character_voice_names": self._voice_pack_names(payload),
+                "style_contract_applied": bool(payload.get("section_style_contract")),
+                "scene_plan_applied": bool(payload.get("scene_brief")),
+                "dialogue_plan_applied": bool(payload.get("dialogue_brief")),
+            },
+            context,
+        )
+
+    def _latest_plan_metadata(
+        self,
+        project_id: int,
+        section_id: int,
+        kind: str,
+        legacy_label: str,
+    ) -> dict[str, Any] | None:
+        versions = self.store.list_versions(project_id, section_id=section_id, kind=kind)
+        if not versions:
+            legacy = self.store.list_versions(project_id, section_id=section_id, kind="section_plan")
+            versions = [row for row in legacy if str(row.get("label") or "") == legacy_label]
         if not versions:
             return None
         meta = self._loads(versions[0].get("metadata_json"))
         return meta or None
+
+    def _latest_scene_brief(self, project_id: int, section_id: int) -> dict[str, Any] | None:
+        """读取独立场景方案，并兼容旧版标签明确的 section_plan。"""
+        return self._latest_plan_metadata(project_id, section_id, "scene_plan", "场景导演")
+
+    def _latest_dialogue_brief(self, project_id: int, section_id: int) -> dict[str, Any] | None:
+        """读取独立对白心理方案，并兼容旧版标签明确的 section_plan。"""
+        return self._latest_plan_metadata(project_id, section_id, "dialogue_plan", "对白心理")
 
     def automate_review_rewrite(
         self,

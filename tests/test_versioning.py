@@ -17,7 +17,11 @@ TEST_OUTPUT = ROOT / "test-output"
 class VersioningTests(unittest.TestCase):
     def test_finalize_and_unfinalize(self) -> None:
         TEST_OUTPUT.mkdir(exist_ok=True)
-        store = NovelStore(TEST_OUTPUT / f"versioning_{uuid.uuid4().hex}.db")
+        case = uuid.uuid4().hex
+        store = NovelStore(
+            TEST_OUTPUT / f"versioning_{case}.db",
+            projects_root=TEST_OUTPUT / f"versioning_{case}_projects",
+        )
         project_id = store.create_project({"title": "测试"})
         chapter_id = store.save_chapter(project_id, {"number": 1, "title": "一"})
         section_id = store.save_section(chapter_id, {"number": 1, "title": "一节"})

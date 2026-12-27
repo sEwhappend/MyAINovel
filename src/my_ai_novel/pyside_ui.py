@@ -5066,9 +5066,41 @@ if PYSIDE6_AVAILABLE:
                 return
             version_id = int(row.get("id", 0) or 0)
             index = self.current_version_ids.index(version_id) + 1 if version_id in self.current_version_ids else "?"
-            self.version_text_title.setText(
-                f"{prefix}：{index} | {row.get('kind', '')} | {row.get('status', '')} | {row.get('label', '')}"
-            )
+            parts = [
+                f"{prefix}：{index}",
+                f"类型: {row.get('kind', '')}",
+                f"状态: {row.get('status', '')}",
+                f"标签: {row.get('label', '')}",
+            ]
+            parts.extend(self._version_metadata_title_parts(row))
+            self.version_text_title.setText(" | ".join(str(part) for part in parts if str(part).strip()))
+
+        def _version_metadata_title_parts(self, row: dict[str, Any]) -> list[str]:
+            metadata = self._loads(row.get("metadata_json"))
+            if not isinstance(metadata, dict):
+                return []
+            parts = []
+            source_version_id = metadata.get("source_version_id")
+            review_version_id = metadata.get("review_version_id")
+            rewrite_stage = metadata.get("rewrite_stage")
+            diagnostic_categories = metadata.get("diagnostic_categories")
+            if source_version_id not in (None, ""):
+                parts.append(f"来源版本: {source_version_id}")
+            if review_version_id not in (None, ""):
+                parts.append(f"审稿版本: {review_version_id}")
+            if rewrite_stage:
+                parts.append(f"改写层级: {rewrite_stage}")
+            categories_text = self._diagnostic_categories_title(diagnostic_categories)
+            if categories_text:
+                parts.append(f"诊断分类: {categories_text}")
+            return parts
+
+        def _diagnostic_categories_title(self, value: Any) -> str:
+            if isinstance(value, list):
+                return ", ".join(str(item) for item in value if str(item).strip())
+            if isinstance(value, str):
+                return value.strip()
+            return ""
 
         def _refresh_structure_preserving_selection(
             self,

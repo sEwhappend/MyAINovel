@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 import uuid
@@ -18,7 +19,10 @@ TEST_OUTPUT = ROOT / "test-output"
 class RetrievalTests(unittest.TestCase):
     def setUp(self) -> None:
         TEST_OUTPUT.mkdir(exist_ok=True)
-        self.store = NovelStore(TEST_OUTPUT / f"retrieval_{uuid.uuid4().hex}.db")
+        self.store = NovelStore(
+            TEST_OUTPUT / f"retrieval_{uuid.uuid4().hex}.db",
+            TEST_OUTPUT / f"retrieval_projects_{uuid.uuid4().hex}",
+        )
         self.project_id = self.store.create_project({"title": "测试"})
 
     def test_context_includes_previous_finalized_section(self) -> None:
@@ -97,6 +101,80 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(set(kinds[:2]), {"organization", "character"})
         self.assertEqual(set(kinds[2:5]), {"foreshadowing", "location", "timeline_event"})
         self.assertEqual(kinds[5], "rule")
+
+    def test_character_voice_pack_uses_exact_section_character_names(self) -> None:
+        cid = self.store.save_chapter(self.project_id, {"number": 1, "title": "章一"})
+        sid = self.store.save_section(
+            cid,
+            {
+                "number": 1,
+                "title": "第一节",
+                "characters_json": ["林砚", "顾眠", "缺失者"],
+            },
+        )
+        self.store.save_world_item(
+            self.project_id,
+            {
+                "kind": "character",
+                "name": "林砚",
+                "summary": "旧宅调查者",
+                "details": {
+                    "identity": "调查员",
+                    "current_stance": "暂时隐瞒委托来源",
+                    "speech_style": "短句，回避情绪",
+                    "speech_style_profile": {
+                        "sentence_length": "偏短",
+                        "tone": ["克制"],
+                        "catchphrases": ["先看证据"],
+                        "taboo_words": ["命中注定"],
+                        "emotion_leak": "紧张时省略主语",
+                        "information_style": "先给结论，隐去来源",
+                        "conflict_style": "先反问再沉默",
+                    },
+                    "hidden_intent": "不让同伴知道雇主身份",
+                    "relationships": [{"target": "顾眠", "type": "ally"}],
+                },
+            },
+        )
+        self.store.save_world_item(
+            self.project_id,
+            {
+                "kind": "character",
+                "name": "林砚旧友",
+                "summary": "名字相近但不应匹配",
+                "details": {"speech_style": "热情长句"},
+            },
+        )
+        self.store.save_world_item(
+            self.project_id,
+            {
+                "kind": "location",
+                "name": "顾眠",
+                "summary": "同名非角色资料不应进入声音包",
+            },
+        )
+
+        pack = retrieve_context(self.store, self.project_id, cid, sid, "完全无关的检索词")
+
+        self.assertIn("林砚", [item["name"] for item in pack["long_term"]])
+        voices = pack["character_voice_pack"]
+        self.assertEqual([character["name"] for character in voices["characters"]], ["林砚"])
+        self.assertEqual(voices["missing_characters"], ["顾眠", "缺失者"])
+        voice = voices["characters"][0]
+        self.assertEqual(voice["identity"], "调查员")
+        self.assertEqual(voice["current_position"], "暂时隐瞒委托来源")
+        self.assertEqual(voice["speech_style"], "短句，回避情绪")
+        self.assertEqual(voice["speech_style_profile"]["sentence_length"], "偏短")
+        self.assertEqual(voice["speech_style_profile"]["tone"], ["克制"])
+        self.assertEqual(voice["sentence_pattern"], "偏短")
+        self.assertEqual(voice["expression_habits"], ["先看证据"])
+        self.assertEqual(voice["avoid_expressions"], ["命中注定"])
+        self.assertEqual(voice["emotional_expression"], "紧张时省略主语")
+        self.assertEqual(voice["hidden_intention"], "不让同伴知道雇主身份")
+        self.assertEqual(voice["relationships_in_scene"], [{"target": "顾眠", "type": "ally"}])
+        serialized = json.dumps(voices, ensure_ascii=False)
+        self.assertNotIn("林砚旧友", serialized)
+        self.assertNotIn("同名非角色资料", serialized)
 
 
 if __name__ == "__main__":
